@@ -132,6 +132,10 @@ pub fn collect(sys: &Path, proc_cpuinfo: &Path, proc_meminfo: &Path) -> Hardware
             if class >> 8 != 0x0300 && class >> 8 != 0x0302 {
                 continue;
             }
+            // An SR-IOV virtual function is a slice of a GPU already listed, not another GPU.
+            if fs::symlink_metadata(p.join("physfn")).is_ok() {
+                continue;
+            }
             let addr = e.file_name().to_string_lossy().into_owned();
             let vendor_id = read_hex(&p.join("vendor")).unwrap_or(0) as u16;
             let sriov_totalvfs = fs::read_to_string(p.join("sriov_totalvfs"))
@@ -315,5 +319,51 @@ mod tests {
             .tier,
             Tier::T0
         );
+    }
+
+    /// Throwaway sysfs tree with IOMMU on; removed on drop.
+    struct FakeSys(std::path::PathBuf);
+    impl FakeSys {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("arbiter-probe-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("bus/pci/devices")).unwrap();
+            fs::write(root.join("cpuinfo"), "processor : 0\nflags : fpu vmx\n").unwrap();
+            fs::write(root.join("meminfo"), "MemTotal: 32768000 kB\n").unwrap();
+            Self(root)
+        }
+        fn dev(&self, addr: &str, vendor: &str, class: &str, group: u32) -> std::path::PathBuf {
+            use std::os::unix::fs::symlink;
+            let dev = self.0.join("bus/pci/devices").join(addr);
+            let grp = self.0.join(format!("kernel/iommu_groups/{group}"));
+            fs::create_dir_all(&dev).unwrap();
+            fs::create_dir_all(grp.join("devices")).unwrap();
+            fs::write(dev.join("vendor"), vendor).unwrap();
+            fs::write(dev.join("class"), class).unwrap();
+            symlink(&grp, dev.join("iommu_group")).unwrap();
+            symlink(&dev, grp.join("devices").join(addr)).unwrap();
+            dev
+        }
+        fn collect(&self) -> Hardware {
+            collect(&self.0, &self.0.join("cpuinfo"), &self.0.join("meminfo"))
+        }
+    }
+    impl Drop for FakeSys {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sriov_virtual_functions_are_not_extra_gpus() {
+        let sys = FakeSys::new("vf");
+        let pf = sys.dev("0000:00:02.0", "0x8086", "0x030000", 1);
+        let vf = sys.dev("0000:00:02.1", "0x8086", "0x030000", 2);
+        std::os::unix::fs::symlink(&pf, vf.join("physfn")).unwrap();
+        let hw = sys.collect();
+        assert_eq!(hw.gpus.len(), 1);
+        assert!(hw.gpus[0].sriov_capable);
+        assert_eq!(decide_tier(&hw).tier, Tier::T1);
     }
 }
