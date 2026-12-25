@@ -117,11 +117,15 @@ impl Controller {
                 // This safety floor is deliberately allowed to override the governor's step cap:
                 // a guest that actually needs more RAM must get it before it OOMs.
                 let next = arbiter_policy::clamp(next, &self.limits, guest.mem_used_mb);
-                d.outcome = match self.actuate(next, levers) {
-                    Ok(()) => {
-                        self.governor.commit(now_ms);
-                        Outcome::Applied(next)
-                    }
+                let before = self.current;
+                let result = self.actuate(next, levers);
+                // A partly failed move (cores moved, RAM lever failed) still changed the machine,
+                // so it starts the cooldown too; a move that changed nothing may retry at once.
+                if self.current != before {
+                    self.governor.commit(now_ms);
+                }
+                d.outcome = match result {
+                    Ok(()) => Outcome::Applied(next),
                     Err(e) => Outcome::LeverError(e),
                 };
             }
@@ -398,6 +402,31 @@ guest_ram_mb = 12288
                 && line.contains("\"outcome\":\"applied\"")
                 && line.contains("windows build"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn partly_failed_moves_respect_the_cooldown() {
+        let (mut c, mut l) = (
+            controller(),
+            MockLevers {
+                fail_mem: true,
+                ..Default::default()
+            },
+        );
+        let mut moved_at = Vec::new();
+        for t in 0..20u64 {
+            let s = if t % 2 == 0 { building() } else { quiet() };
+            let pins = l.pins.len();
+            c.tick(t * 1000, &s, &mut l);
+            if l.pins.len() > pins {
+                moved_at.push(t * 1000);
+            }
+        }
+        assert!(moved_at.len() > 1);
+        assert!(
+            moved_at.windows(2).all(|w| w[1] - w[0] >= 3000),
+            "a failing RAM lever must not let cores flap: {moved_at:?}"
         );
     }
 }
