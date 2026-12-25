@@ -10,6 +10,10 @@ pub trait Levers {
     fn fence_host_cores(&mut self, cores: &[u32]) -> Result<(), String>;
     /// `virsh setmem --live` (balloon, Tier 0) or virtio-mem resize, in MiB.
     fn set_guest_memory_mb(&mut self, mb: u64) -> Result<(), String>;
+    /// MiB the balloon holds inside the guest right now, as measured (not as last requested:
+    /// inflating takes time). Windows counts these pages as used memory. For the balloon this is
+    /// `virsh dominfo` max memory - `virsh dommemstat` actual; virtio-mem has no balloon, so 0.
+    fn guest_balloon_mb(&mut self) -> Result<u64, String>;
 }
 
 /// Prints what it would do. Default backend until the libvirt actuator is implemented.
@@ -28,6 +32,9 @@ impl Levers for LogLevers {
         eprintln!("[lever:dry-run] guest memory -> {mb} MiB");
         Ok(())
     }
+    fn guest_balloon_mb(&mut self) -> Result<u64, String> {
+        Ok(0) // nothing was really inflated
+    }
 }
 
 /// Records calls instead of touching any hypervisor (tests).
@@ -37,6 +44,9 @@ pub struct MockLevers {
     pub pins: Vec<Vec<u32>>,
     pub fences: Vec<Vec<u32>>,
     pub mem: Vec<u64>,
+    /// What `guest_balloon_mb` reports.
+    pub balloon_mb: u64,
+    pub fail_balloon: bool,
     /// Fail the vCPU pin / host fence / memory lever respectively.
     pub fail: bool,
     pub fail_fence: bool,
@@ -65,6 +75,12 @@ impl Levers for MockLevers {
         }
         self.mem.push(mb);
         Ok(())
+    }
+    fn guest_balloon_mb(&mut self) -> Result<u64, String> {
+        if self.fail_balloon {
+            return Err("mock balloon read failure".into());
+        }
+        Ok(self.balloon_mb)
     }
 }
 

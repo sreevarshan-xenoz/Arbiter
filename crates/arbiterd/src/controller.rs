@@ -8,6 +8,7 @@ use arbiter_policy::{
     classify, Allocation, GovDecision, Governor, HoldReason, Limits, LoadClass, Profile, Snapshot,
 };
 use serde::Serialize;
+use std::collections::VecDeque;
 
 /// Agent reports older than this are treated as "no data" (fail safe: hold).
 pub const STALE_GUEST_MS: u64 = 5000;
@@ -47,6 +48,8 @@ pub struct Controller {
     /// Physical cores (each a list of its logical CPUs) in the order Windows takes them
     /// (see `topology`); the host gets the rest.
     core_order: Vec<Vec<u32>>,
+    /// (time, balloon MiB) readings back to the one just before the latest agent report.
+    balloon: VecDeque<(u64, u64)>,
 }
 
 impl Controller {
@@ -66,6 +69,7 @@ impl Controller {
             current: initial,
             locked: false,
             core_order,
+            balloon: VecDeque::new(),
         }
     }
 
@@ -103,10 +107,20 @@ impl Controller {
             return d;
         }
 
+        let ballooned = match levers.guest_balloon_mb() {
+            Ok(mb) => self.balloon_at_report(now_ms, snap.guest_age_ms, mb),
+            Err(e) => {
+                // Without it the guest's real usage is unknown: never guess, move nothing.
+                d.outcome = Outcome::LeverError(format!("read balloon: {e}"));
+                return d;
+            }
+        };
+        let in_use_mb = guest.mem_used_mb.saturating_sub(ballooned);
+
         let (want, rule) =
             self.profile
                 .decide(snap, host_class, guest_class, self.current, &self.limits);
-        let target = arbiter_policy::clamp(want, &self.limits, guest.mem_used_mb);
+        let target = arbiter_policy::clamp(want, &self.limits, in_use_mb);
         d.rule = rule;
         d.target = Some(target);
 
@@ -116,7 +130,7 @@ impl Controller {
                 // Re-clamp the intermediate step: a RAM step must still respect in-use + headroom.
                 // This safety floor is deliberately allowed to override the governor's step cap:
                 // a guest that actually needs more RAM must get it before it OOMs.
-                let next = arbiter_policy::clamp(next, &self.limits, guest.mem_used_mb);
+                let next = arbiter_policy::clamp(next, &self.limits, in_use_mb);
                 let before = self.current;
                 let result = self.actuate(next, levers);
                 // A partly failed move (cores moved, RAM lever failed) still changed the machine,
@@ -131,6 +145,19 @@ impl Controller {
             }
         }
         d
+    }
+
+    /// How much of the guest's reported "used" memory was balloon when the report was taken.
+    /// The report is slightly older than the reading, so take the lowest reading from just before
+    /// the report until now: while the balloon inflates, subtracting the newer, larger value would
+    /// understate real usage and let RAM shrink too far.
+    fn balloon_at_report(&mut self, now_ms: u64, report_age_ms: u64, balloon_mb: u64) -> u64 {
+        self.balloon.push_back((now_ms, balloon_mb));
+        let reported_at = now_ms.saturating_sub(report_age_ms);
+        while self.balloon.get(1).is_some_and(|&(t, _)| t <= reported_at) {
+            self.balloon.pop_front();
+        }
+        self.balloon.iter().map(|&(_, mb)| mb).min().unwrap_or(0)
     }
 
     /// Split `core_order` into (guest, host) logical-CPU sets, each sorted.
@@ -428,5 +455,61 @@ guest_ram_mb = 12288
             moved_at.windows(2).all(|w| w[1] - w[0] >= 3000),
             "a failing RAM lever must not let cores flap: {moved_at:?}"
         );
+    }
+
+    #[test]
+    fn balloon_pages_are_not_mistaken_for_guest_usage() {
+        // Windows really uses 4000 MiB throughout; the balloon's pages show up on top of that.
+        let (mut c, mut l) = (controller(), MockLevers::default());
+        l.balloon_mb = 16384 - c.current().guest_ram_mb;
+        for t in 0..60u64 {
+            // The report was taken just before this tick, so it still sees the old balloon size.
+            let used = 4000 + l.balloon_mb;
+            c.tick(t * 1000, &snap(None, 30.0, used), &mut l);
+            l.balloon_mb = 16384 - c.current().guest_ram_mb;
+        }
+        assert!(l.mem.is_empty(), "RAM must stay put: {:?}", l.mem);
+
+        // A build grows RAM once, and the end of the build shrinks it once.
+        for t in 60..120u64 {
+            let used = 4000 + l.balloon_mb;
+            let s = if t < 90 {
+                snap(Some("devenv.exe"), 90.0, used)
+            } else {
+                snap(None, 30.0, used)
+            };
+            c.tick(t * 1000, &s, &mut l);
+            l.balloon_mb = 16384 - c.current().guest_ram_mb;
+        }
+        assert_eq!(l.mem, vec![12288, 8192]);
+    }
+
+    #[test]
+    fn report_older_than_the_balloon_change_does_not_understate_usage() {
+        let (mut c, mut l) = (controller(), MockLevers::default());
+        // Balloon at 1000 MiB, Windows really uses 9000: floor is 10536.
+        l.balloon_mb = 1000;
+        let mut s = snap(None, 30.0, 10000);
+        c.tick(0, &s, &mut l);
+        assert_eq!(c.current().guest_ram_mb, 10536);
+        // The balloon has inflated since, but the report still dates from before that.
+        l.balloon_mb = 5848;
+        s.guest_age_ms = 3900;
+        let d = c.tick(4000, &s, &mut l);
+        assert_eq!(d.target.unwrap().guest_ram_mb, 10536);
+    }
+
+    #[test]
+    fn unreadable_balloon_moves_nothing() {
+        let (mut c, mut l) = (
+            controller(),
+            MockLevers {
+                fail_balloon: true,
+                ..Default::default()
+            },
+        );
+        let d = c.tick(0, &building(), &mut l);
+        assert!(matches!(&d.outcome, Outcome::LeverError(e) if e.contains("balloon")));
+        assert!(l.pins.is_empty() && l.mem.is_empty());
     }
 }
