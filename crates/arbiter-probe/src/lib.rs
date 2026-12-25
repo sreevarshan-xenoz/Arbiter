@@ -23,6 +23,8 @@ pub struct Gpu {
     pub pci_addr: String,
     pub vendor_id: u16,
     pub is_integrated_intel: bool,
+    /// Graphics built into an AMD CPU (APU).
+    pub is_integrated_amd: bool,
     pub sriov_totalvfs: u32,
     /// Some Intel iGPU SR-IOV drivers report `sriov_totalvfs = 0` even when VFs work, so
     /// capability is also inferred from `sriov_numvfs` and enumerated VF functions.
@@ -30,6 +32,12 @@ pub struct Gpu {
     pub iommu_group: Option<u32>,
     /// True when the GPU is the only non-bridge VGA/3D function (plus its audio) in its group.
     pub group_isolated: bool,
+}
+
+impl Gpu {
+    pub fn is_integrated(&self) -> bool {
+        self.is_integrated_intel || self.is_integrated_amd
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,9 +78,9 @@ pub fn decide_tier(hw: &Hardware) -> Verdict {
     let dgpu: Vec<&Gpu> = hw
         .gpus
         .iter()
-        .filter(|g| !g.is_integrated_intel && g.group_isolated)
+        .filter(|g| !g.is_integrated() && g.group_isolated)
         .collect();
-    let has_igpu = hw.gpus.iter().any(|g| g.is_integrated_intel);
+    let has_igpu = hw.gpus.iter().any(Gpu::is_integrated);
 
     let mut tier = Tier::T0;
     if hw.iommu_enabled && igpu_sriov {
@@ -155,10 +163,12 @@ pub fn collect(sys: &Path, proc_cpuinfo: &Path, proc_meminfo: &Path) -> Hardware
                 .unwrap_or(false);
             // Intel iGPU lives at 00:02.0 by convention.
             let is_integrated_intel = vendor_id == 0x8086 && addr.ends_with(":00:02.0");
+            let is_integrated_amd = vendor_id == 0x1002 && shares_slot_with_amd_cpu(sys, &addr);
             gpus.push(Gpu {
                 pci_addr: addr,
                 vendor_id,
                 is_integrated_intel,
+                is_integrated_amd,
                 sriov_totalvfs,
                 sriov_capable,
                 iommu_group: group,
@@ -181,6 +191,17 @@ fn read_hex(p: &Path) -> Option<u32> {
         16,
     )
     .ok()
+}
+
+/// AMD iGPUs have no fixed address. What sets them apart is that the CPU's own functions (security
+/// processor, USB, audio; vendor 0x1022) sit on the same PCI slot, while every function of a
+/// discrete Radeon carries the GPU vendor id 0x1002.
+fn shares_slot_with_amd_cpu(sys: &Path, gpu_addr: &str) -> bool {
+    let Some((slot, _)) = gpu_addr.rsplit_once('.') else {
+        return false;
+    };
+    (0..8)
+        .any(|f| read_hex(&sys.join(format!("bus/pci/devices/{slot}.{f}/vendor"))) == Some(0x1022))
 }
 
 /// True when a PCI function declares this GPU as its physical function (an enumerated SR-IOV VF).
@@ -233,6 +254,7 @@ mod tests {
             },
             vendor_id: if intel { 0x8086 } else { 0x10de },
             is_integrated_intel: intel,
+            is_integrated_amd: false,
             sriov_totalvfs: sriov,
             sriov_capable: sriov > 0,
             iommu_group: Some(1),
@@ -365,5 +387,41 @@ mod tests {
         assert_eq!(hw.gpus.len(), 1);
         assert!(hw.gpus[0].sriov_capable);
         assert_eq!(decide_tier(&hw).tier, Tier::T1);
+    }
+
+    /// An APU: iGPU isolated in its own group, CPU functions on the same slot.
+    fn amd_apu(sys: &FakeSys) {
+        sys.dev("0000:05:00.0", "0x1002", "0x030000", 1);
+        sys.dev("0000:05:00.1", "0x1002", "0x040300", 1);
+        sys.dev("0000:05:00.2", "0x1022", "0x108000", 2);
+    }
+
+    #[test]
+    fn amd_igpu_does_not_count_as_an_isolated_dgpu() {
+        let sys = FakeSys::new("apu-shared");
+        amd_apu(&sys);
+        sys.dev("0000:01:00.0", "0x10de", "0x030000", 3);
+        sys.dev("0000:02:00.0", "0x144d", "0x010802", 3); // NVMe in the dGPU's group
+        assert_eq!(decide_tier(&sys.collect()).tier, Tier::T0);
+    }
+    #[test]
+    fn amd_igpu_plus_isolated_dgpu_is_t2() {
+        let sys = FakeSys::new("apu-isolated");
+        amd_apu(&sys);
+        sys.dev("0000:01:00.0", "0x10de", "0x030000", 3);
+        assert_eq!(decide_tier(&sys.collect()).tier, Tier::T2);
+    }
+    #[test]
+    fn amd_igpu_alone_is_t0() {
+        let sys = FakeSys::new("apu-only");
+        amd_apu(&sys);
+        assert_eq!(decide_tier(&sys.collect()).tier, Tier::T0);
+    }
+    #[test]
+    fn single_discrete_radeon_is_still_t3() {
+        let sys = FakeSys::new("radeon");
+        sys.dev("0000:03:00.0", "0x1002", "0x030000", 1);
+        sys.dev("0000:03:00.1", "0x1002", "0x040300", 1);
+        assert_eq!(decide_tier(&sys.collect()).tier, Tier::T3);
     }
 }
